@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>磁盘余量告警演练台</title>
+<style>
+  :root { --bg:#0f172a; --card:#1e293b; --line:#334155; --txt:#e2e8f0; --muted:#94a3b8; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+         background:var(--bg); color:var(--txt); font-size:14px; }
+  header { padding:16px 24px; border-bottom:1px solid var(--line); display:flex; align-items:baseline; gap:12px; }
+  header h1 { font-size:18px; margin:0; }
+  header .ver { color:var(--muted); font-size:12px; }
+  main { padding:20px 24px; display:grid; grid-template-columns: 1fr 1fr; gap:16px; max-width:1400px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px; }
+  .card h2 { font-size:14px; margin:0 0 12px; color:var(--muted); font-weight:600; letter-spacing:.5px; }
+  .span2 { grid-column: 1 / -1; }
+  label { display:block; font-size:12px; color:var(--muted); margin:10px 0 4px; }
+  textarea, input, select { width:100%; background:#0b1220; color:var(--txt); border:1px solid var(--line);
+         border-radius:6px; padding:8px 10px; font-size:13px; font-family:inherit; }
+  textarea { min-height:64px; resize:vertical; font-family:ui-monospace, Menlo, Consolas, monospace; }
+  button { background:#2563eb; color:#fff; border:0; border-radius:6px; padding:8px 16px; cursor:pointer;
+           font-size:13px; margin-top:12px; }
+  button:hover { background:#1d4ed8; }
+  button.secondary { background:#475569; }
+  button.secondary:hover { background:#334155; }
+  .row { display:flex; gap:12px; align-items:flex-end; flex-wrap:wrap; }
+  .row > div { flex:1; min-width:140px; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--line); white-space:nowrap; }
+  th { color:var(--muted); font-weight:500; font-size:12px; }
+  .badge { display:inline-block; padding:2px 10px; border-radius:999px; font-size:12px; font-weight:600; }
+  .badge-正常 { background:#14532d; color:#86efac; }
+  .badge-待触发 { background:#713f12; color:#fde047; }
+  .badge-告警 { background:#7f1d1d; color:#fca5a5; }
+  .empty { color:var(--muted); padding:16px 0; text-align:center; }
+  .meta { font-size:12px; color:var(--muted); margin-top:8px; }
+  .ok-msg { color:#86efac; font-size:12px; margin-left:8px; }
+  .err-msg { color:#fca5a5; font-size:12px; margin-left:8px; }
+  #events { max-height:240px; overflow:auto; font-family:ui-monospace, Menlo, Consolas, monospace; font-size:12px; }
+  .ev { padding:4px 0; border-bottom:1px dashed var(--line); display:flex; gap:8px; }
+  .ev .t { color:var(--muted); flex:none; }
+  .ev-stale { color:#f0abfc; } .ev-reset { color:#fdba74; } .ev-query_failed, .ev-error { color:#fca5a5; }
+  .ev-rule { color:#93c5fd; } .ev-sample { color:#cbd5e1; }
+  code { background:#0b1220; padding:1px 6px; border-radius:4px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>磁盘余量告警演练台</h1>
+  <span class="ver">规则版本 <b id="exprVersion">-</b> · 最近接纳采样 <b id="lastAccepted">-</b> · 在途 <b id="inFlight">0</b></span>
+</header>
+
+<main>
+  <section class="card">
+    <h2>告警规则（保存无需等查询回包）</h2>
+    <label>PromQL 表达式（改动会清空告警与计时，旧在途结果作废）</label>
+    <textarea id="expr"></textarea>
+    <label>等待时长 wait_seconds（秒；只改时长沿用计时并立即重判）</label>
+    <input id="waitSeconds" type="number" min="1" step="1" />
+    <div>
+      <button id="saveRuleBtn">保存规则</button><span id="saveMsg"></span>
+    </div>
+    <div class="meta">规则持久化于容器内 <code>/data/rules.json</code>，重启演练页后仍生效。</div>
+  </section>
+
+  <section class="card">
+    <h2>采样与 Prometheus 替身</h2>
+    <div class="row">
+      <div>
+        <label>替身样例</label>
+        <select id="scenario"></select>
+      </div>
+      <div>
+        <label>全局回包延迟（毫秒）</label>
+        <input id="latency" type="number" min="0" step="100" />
+      </div>
+      <div style="flex:0 0 auto">
+        <button id="applyMockBtn" class="secondary">应用替身配置</button>
+      </div>
+    </div>
+    <div class="row">
+      <div>
+        <label>本次采样附加延迟（毫秒，用于制造乱序回包）</label>
+        <input id="oneShotDelay" type="number" min="0" step="100" placeholder="0" />
+      </div>
+      <div style="flex:0 0 auto">
+        <button id="sampleBtn">立即并发采样</button>
+      </div>
+    </div>
+    <div class="meta" id="sampleMsg"></div>
+  </section>
+
+  <section class="card span2">
+    <h2>实例 / 挂载点状态（正常 · 待触发 · 告警）</h2>
+    <table>
+      <thead><tr>
+        <th>实例</th><th>挂载点</th><th>状态</th><th>连续命中</th><th>等待阈值</th>
+        <th>首次命中</th><th>最近采样</th>
+      </tr></thead>
+      <tbody id="targetRows"><tr><td colspan="7" class="empty">暂无数据，发起采样后出现</td></tr></tbody>
+    </table>
+  </section>
+
+  <section class="card span2">
+    <h2>事件日志（采样接纳 / 作废 / 清零 / 失败）</h2>
+    <div id="events"></div>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+
+async function api(path, opts) {
+  const r = await fetch(path, opts);
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || ("HTTP " + r.status));
+  return data;
+}
+
+async function loadMockConfig() {
+  try {
+    const cfg = await api("/api/mock/config");
+    const sel = $("scenario");
+    sel.innerHTML = "";
+    for (const name of cfg.available) {
+      const o = document.createElement("option");
+      o.value = name; o.textContent = name;
+      if (name === cfg.scenario) o.selected = true;
+      sel.appendChild(o);
+    }
+    $("latency").value = cfg.latency_ms;
+  } catch (e) {
+    $("sampleMsg").textContent = "替身不可达：" + e.message;
+  }
+}
+
+$("saveRuleBtn").onclick = async () => {
+  const msg = $("saveMsg");
+  msg.className = ""; msg.textContent = "";
+  try {
+    const r = await api("/api/rules", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({ expr: $("expr").value, wait_seconds: Number($("waitSeconds").value) })
+    });
+    msg.className = "ok-msg";
+    msg.textContent = r.expr_changed
+      ? "已保存：表达式改版，状态与计时已清空，旧在途结果将作废"
+      : "已保存：沿用计时并立即按新时长重判";
+  } catch (e) { msg.className = "err-msg"; msg.textContent = e.message; }
+};
+
+$("applyMockBtn").onclick = async () => {
+  try {
+    await api("/api/mock/config", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({ scenario: $("scenario").value, latency_ms: Number($("latency").value || 0) })
+    });
+    $("sampleMsg").textContent = "替身配置已应用";
+  } catch (e) { $("sampleMsg").textContent = "应用失败：" + e.message; }
+};
+
+$("sampleBtn").onclick = async () => {
+  const delayRaw = $("oneShotDelay").value;
+  const body = {};
+  if (delayRaw !== "") body.delay_ms = Number(delayRaw);
+  try {
+    const r = await api("/api/sample", {
+      method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)
+    });
+    $("sampleMsg").textContent = "采样已入队（job " + r.job_id + "），接口不等待回包";
+  } catch (e) { $("sampleMsg").textContent = "采样失败：" + e.message; }
+};
+
+function renderState(s) {
+  $("exprVersion").textContent = "v" + s.expr_version;
+  $("lastAccepted").textContent = s.last_accepted_ts || "无";
+  $("inFlight").textContent = s.in_flight.length;
+  if (document.activeElement !== $("expr")) $("expr").value = s.rule.expr;
+  if (document.activeElement !== $("waitSeconds")) $("waitSeconds").value = s.rule.wait_seconds;
+
+  const tbody = $("targetRows");
+  if (!s.targets.length) {
+    tbody.innerHTML = '<tr><td colspan="7" class="empty">暂无数据，发起采样后出现</td></tr>';
+  } else {
+    tbody.innerHTML = s.targets.map((t) => `
+      <tr>
+        <td>${t.instance}</td><td><code>${t.mountpoint}</code></td>
+        <td><span class="badge badge-${t.status}">${t.status}</span></td>
+        <td>${t.streak_seconds} s</td><td>${t.wait_seconds} s</td>
+        <td>${t.first_hit_at || "-"}</td><td>${t.last_sample_at || "-"}</td>
+      </tr>`).join("");
+  }
+
+  $("events").innerHTML = s.events.map((e) => `
+    <div class="ev ev-${e.kind}"><span class="t">${new Date(e.ts).toLocaleTimeString()}</span><span>${e.message}</span></div>
+  `).join("") || '<div class="empty">暂无事件</div>';
+}
+
+async function poll() {
+  try { renderState(await api("/api/state")); } catch (e) { /* 轮询失败静默，下轮重试 */ }
+}
+
+loadMockConfig();
+poll();
+setInterval(poll, 1000);
+</script>
+</body>
+</html>

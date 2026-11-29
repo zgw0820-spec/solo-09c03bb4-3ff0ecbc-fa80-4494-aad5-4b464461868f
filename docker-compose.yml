@@ -1,0 +1,26 @@
+services:
+  drill:
+    build: .
+    command: python -m app.web
+    ports:
+      - "8080:8080"
+    environment:
+      MOCK_QUERY_URL: http://mock:9091/query
+      MOCK_CONFIG_URL: http://mock:9091/config
+      DATA_DIR: /data
+      SAMPLE_INTERVAL: "3"
+      QUERY_TIMEOUT: "10"
+    volumes:
+      - drill-data:/data
+    depends_on:
+      - mock
+
+  mock:
+    build: .
+    command: python -m app.mock
+    # 替身也映射到宿主，方便直接 curl 验证；演练页走内部网络
+    ports:
+      - "9091:9091"
+
+volumes:
+  drill-data:
