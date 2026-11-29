@@ -9,7 +9,13 @@
    且在途结果回来时也用新时长（判定时读当前规则，而非快照）。
 5. 较早的采样（sample_ts 较小）不得覆盖已接纳的较新采样 -> 直接丢弃。
 6. 查询失败不改任何状态。
-7. 并发采样：每次 /api/sample 立即入队线程池，接口先返回 job_id。
+7. 采样调度（有界）：
+   - 同时最多运行 8 个查询；手动采样可占满 8 个在跑名额，另有 8 个排队名额，
+     队满（8 在跑 + 8 排队）时 POST /api/sample 返回 429“忙”，被拒不生成任务。
+   - 自动采样最多一轮在跑/在等；错过的周期合并为一轮等候（coalesce）。
+   - 有空位时等候中的自动采样优先启动，手动采样按入队顺序（FIFO）放行。
+   - 只有查询结束（成功、失败、超时、stale_version/stale_order 作废）才腾名额。
+   回包的告警判定沿用规则 1-6，本文件状态机部分不做改动。
 """
 
 from __future__ import annotations
@@ -19,6 +25,7 @@ import os
 import threading
 import time
 import uuid
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
@@ -32,6 +39,10 @@ DATA_DIR = os.environ.get("DATA_DIR", "/data")
 SAMPLE_INTERVAL = float(os.environ.get("SAMPLE_INTERVAL", "3"))
 # 单次查询超时（秒），超时等同查询失败
 QUERY_TIMEOUT = float(os.environ.get("QUERY_TIMEOUT", "10"))
+# 同时最多运行的查询数（线程池容量 = 在跑名额）
+MAX_RUNNING_QUERIES = 8
+# 手动采样在“在跑名额之外”最多排队的次数
+MAX_MANUAL_QUEUED = 8
 
 RULES_PATH = os.path.join(DATA_DIR, "rules.json")
 
@@ -76,6 +87,18 @@ def create_app() -> Flask:
     events: list[dict] = []          # 环形事件日志（最多保留 200 条）
     jobs: dict[str, dict] = {}       # 在途/历史采样任务
 
+    # ---------- 采样调度状态（与上面同锁 state_lock） ----------
+    # 运行中的查询数；上限 MAX_RUNNING_QUERIES，只有查询结束才递减
+    running_queries = 0
+    # 手动采样等候队列（有界，长度上限 MAX_MANUAL_QUEUED，FIFO）
+    manual_queue: deque[str] = deque()
+    # 自动采样任务：None 表示当前没有任何自动采样；否则指向其 job_id
+    auto_job_id: str | None = None
+    # 自动采样是否在等候空位（auto_job_id 存在但尚未开跑）
+    auto_waiting = False
+    # 自动采样在跑/在等期间又错过的周期：合并为“再来一轮”的标志
+    auto_pending = False
+
     def load_rule() -> None:
         nonlocal rule
         try:
@@ -115,11 +138,20 @@ def create_app() -> Flask:
 
     load_rule()
 
-    # ---------- 采样任务 ----------
-    executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="sampler")
+    # ---------- 采样任务与有界调度 ----------
+    # 池容量等于在跑名额上限；任务只在 dispatcher_locked 放行后 submit，
+    # 因此线程池本身永远不会积压，背压/排队全部由本模块的有界队列控制。
+    executor = ThreadPoolExecutor(
+        max_workers=MAX_RUNNING_QUERIES, thread_name_prefix="sampler"
+    )
+    # 保留 future 引用避免被回收
+    app_futures: set = set()
 
     def run_query(job_id: str, version: int, delay_ms: int | None) -> None:
-        """在工作线程中向替身发起一次即时查询，并按规则接纳结果。"""
+        """在工作线程中向替身发起一次即时查询，并按规则接纳结果。
+
+        无论查询成功、失败、超时还是回包作废，结束后都由 release_slot 腾名额。
+        """
         try:
             resp = requests.get(
                 MOCK_QUERY_URL,
@@ -149,15 +181,24 @@ def create_app() -> Flask:
         with state_lock:
             return rule["expr"]
 
+    def finish_job_locked(job_id: str, **fields) -> None:
+        """调用方持有 state_lock。就地更新任务终态，保留入队时的元数据。"""
+        record = jobs.get(job_id)
+        if record is None:
+            record = {}
+            jobs[job_id] = record
+        record.update(fields)
+        record["finished_at"] = now_ms()
+
     def accept_failure(job_id: str, version: int, reason: str) -> None:
         """查询失败：不改任何状态，只记录事件与任务结果。"""
         with state_lock:
-            jobs[job_id] = {
-                "status": "failed",
-                "version": version,
-                "finished_at": now_ms(),
-                "reason": reason,
-            }
+            finish_job_locked(
+                job_id,
+                status="failed",
+                version=version,
+                reason=reason,
+            )
             push_event_locked("query_failed", f"采样失败（不改状态）：{reason}")
 
     def accept_result(job_id: str, version: int, sample_ts: int, payload: dict) -> None:
@@ -165,13 +206,13 @@ def create_app() -> Flask:
         with state_lock:
             # 规则 3：表达式已改版，旧版本结果作废
             if version != expr_version:
-                jobs[job_id] = {
-                    "status": "stale_version",
-                    "version": version,
-                    "finished_at": now_ms(),
-                    "sample_ts": sample_ts,
-                    "reason": f"表达式已变更为 v{expr_version}，v{version} 结果作废",
-                }
+                finish_job_locked(
+                    job_id,
+                    status="stale_version",
+                    version=version,
+                    sample_ts=sample_ts,
+                    reason=f"表达式已变更为 v{expr_version}，v{version} 结果作废",
+                )
                 push_event_locked(
                     "stale",
                     f"丢弃 v{version} 旧表达式回包（当前 v{expr_version}，sample_ts={iso(sample_ts)}）",
@@ -180,13 +221,13 @@ def create_app() -> Flask:
 
             # 规则 5：较早的采样不得覆盖已接纳的较新采样
             if last_accepted_ts is not None and sample_ts < last_accepted_ts:
-                jobs[job_id] = {
-                    "status": "stale_order",
-                    "version": version,
-                    "finished_at": now_ms(),
-                    "sample_ts": sample_ts,
-                    "reason": f"乱序回包：sample_ts={iso(sample_ts)} 早于最近接纳 {iso(last_accepted_ts)}，丢弃",
-                }
+                finish_job_locked(
+                    job_id,
+                    status="stale_order",
+                    version=version,
+                    sample_ts=sample_ts,
+                    reason=f"乱序回包：sample_ts={iso(sample_ts)} 早于最近接纳 {iso(last_accepted_ts)}，丢弃",
+                )
                 push_event_locked(
                     "stale",
                     f"丢弃乱序回包（{iso(sample_ts)} < {iso(last_accepted_ts)}）",
@@ -252,49 +293,143 @@ def create_app() -> Flask:
                 rejudge_locked(targets[key], current_wait)
 
             last_accepted_ts = sample_ts
-            jobs[job_id] = {
-                "status": "accepted",
-                "version": version,
-                "finished_at": now_ms(),
-                "sample_ts": sample_ts,
-                "hits": sorted(hit_keys),
-            }
+            finish_job_locked(
+                job_id,
+                status="accepted",
+                version=version,
+                sample_ts=sample_ts,
+                hits=sorted(hit_keys),
+            )
             push_event_locked(
                 "sample",
                 f"接纳采样 v{version}（{iso(sample_ts)}），命中 {len(hit_keys)} 个挂载点",
             )
 
+    # ---------- 有界调度 ----------
+    def dispatcher_locked() -> None:
+        """调用方持有 state_lock。有空位时放行等候中的任务。
+
+        优先级：等候中的自动采样先于手动采样；手动采样按入队顺序 FIFO。
+        只在“查询结束腾出名额”或“新任务入队”时被调用。
+        """
+        nonlocal running_queries, auto_waiting
+        while running_queries < MAX_RUNNING_QUERIES:
+            if auto_waiting and auto_job_id is not None:
+                j = jobs[auto_job_id]
+                auto_waiting = False
+                j["status"] = "in_flight"
+                j["started_at"] = now_ms()
+                running_queries += 1
+                submit_query_locked(auto_job_id, j["version"], j.get("delay_ms"))
+                continue
+            if manual_queue:
+                job_id = manual_queue.popleft()
+                j = jobs[job_id]
+                j["status"] = "in_flight"
+                j["started_at"] = now_ms()
+                running_queries += 1
+                submit_query_locked(job_id, j["version"], j.get("delay_ms"))
+                continue
+            return
+
+    def submit_query_locked(job_id: str, version: int, delay_ms: int | None) -> None:
+        """调用方持有 state_lock。把一个已放行的任务交给线程池。"""
+        future = executor.submit(run_query_guarded, job_id, version, delay_ms)
+        app_futures.add(future)
+        future.add_done_callback(app_futures.discard)
+
+    def run_query_guarded(job_id: str, version: int, delay_ms: int | None) -> None:
+        """工作线程入口：包住 run_query，任何路径结束都释放名额并触发再放行。"""
+        nonlocal running_queries, auto_job_id, auto_waiting, auto_pending
+        try:
+            run_query(job_id, version, delay_ms)
+        except Exception as exc:  # 防御：意外异常也按查询失败处理，绝不能漏腾名额
+            accept_failure(job_id, version, f"采样线程异常：{type(exc).__name__}")
+        finally:
+            with state_lock:
+                running_queries -= 1
+                # 自动采样这一轮结束：若期间又错过周期，合并为新一轮立即等候
+                if auto_job_id == job_id:
+                    auto_job_id = None
+                    auto_waiting = False
+                    if auto_pending:
+                        auto_pending = False
+                        enqueue_auto_locked()
+                # 查询结束才腾出名额；立刻按优先级放行下一批等候任务
+                dispatcher_locked()
+
+    def enqueue_manual(delay_ms: int | None) -> str:
+        """手动采样：可占满 8 个在跑名额，再排最多 8 次；队满则拒绝。
+
+        被拒时不写 jobs（不生成任务），由调用方向网页返回 429“忙”。
+        """
+        with state_lock:
+            if len(manual_queue) >= MAX_MANUAL_QUEUED:
+                push_event_locked(
+                    "schedule",
+                    f"手动采样被拒（队满）：在跑 {running_queries}/{MAX_RUNNING_QUERIES}，"
+                    f"排队 {len(manual_queue)}/{MAX_MANUAL_QUEUED}",
+                )
+                raise RuntimeError(
+                    f"采样忙，请稍后再试（在跑 {running_queries}/{MAX_RUNNING_QUERIES}，"
+                    f"排队 {len(manual_queue)}/{MAX_MANUAL_QUEUED}）"
+                )
+            job_id = uuid.uuid4().hex[:12]
+            jobs[job_id] = {
+                "status": "queued",
+                "version": expr_version,
+                "enqueued_at": now_ms(),
+                "auto": False,
+                "delay_ms": delay_ms,
+            }
+            manual_queue.append(job_id)
+            push_event_locked(
+                "schedule",
+                f"手动采样 {job_id} 已排队（在跑 {running_queries}/{MAX_RUNNING_QUERIES}，"
+                f"排队 {len(manual_queue)}/{MAX_MANUAL_QUEUED}）",
+            )
+            dispatcher_locked()
+            return job_id
+
+    def enqueue_auto_locked() -> None:
+        """调用方持有 state_lock。创建/接管唯一一轮自动采样。"""
+        nonlocal auto_job_id, auto_waiting
+        if auto_job_id is not None:
+            return
+        job_id = uuid.uuid4().hex[:12]
+        auto_job_id = job_id
+        auto_waiting = True
+        jobs[job_id] = {
+            "status": "queued",
+            "version": expr_version,
+            "enqueued_at": now_ms(),
+            "auto": True,
+            "delay_ms": None,
+        }
+        push_event_locked(
+            "schedule",
+            f"自动采样 {job_id} 等候空位（在跑 {running_queries}/{MAX_RUNNING_QUERIES}）",
+        )
+        dispatcher_locked()
+
     # ---------- 定时自动采样 ----------
     def scheduler_loop() -> None:
+        nonlocal auto_pending
         if SAMPLE_INTERVAL <= 0:
             return
         while True:
             time.sleep(SAMPLE_INTERVAL)
-            try:
-                enqueue_sample(delay_ms=None, auto=True)
-            except Exception as exc:  # pragma: no cover - 防御
-                with state_lock:
-                    push_event_locked("error", f"自动采样入队失败：{exc}")
-
-    def enqueue_sample(delay_ms: int | None, auto: bool = False) -> str:
-        job_id = uuid.uuid4().hex[:12]
-        with state_lock:
-            version = expr_version
-            jobs[job_id] = {
-                "status": "in_flight",
-                "version": version,
-                "enqueued_at": now_ms(),
-                "auto": auto,
-                "delay_ms": delay_ms,
-            }
-        # 线程池满时抛出异常，由调用方转 429
-        future = executor.submit(run_query, job_id, version, delay_ms)
-        with state_lock:
-            jobs[job_id]["future"] = "submitted"
-        # future 不阻塞保存/查询接口；保留引用避免被回收
-        app.config.setdefault("_futures", set()).add(future)
-        future.add_done_callback(lambda f: app.config["_futures"].discard(f))
-        return job_id
+            with state_lock:
+                if auto_job_id is not None:
+                    # 上一轮（在跑或在等）还没结束：错过的周期合并为一轮，不新增任务
+                    if not auto_pending:
+                        auto_pending = True
+                        push_event_locked(
+                            "schedule",
+                            "自动采样周期到达但上一轮未结束，错过的周期合并为一轮等候",
+                        )
+                else:
+                    enqueue_auto_locked()
 
     threading.Thread(target=scheduler_loop, name="auto-sampler", daemon=True).start()
 
@@ -322,17 +457,29 @@ def create_app() -> Flask:
                     }
                 )
             rows.sort(key=lambda r: (r["instance"], r["mountpoint"]))
-            in_flight = [
-                {"job_id": jid, "version": j["version"], "enqueued_at": iso(j["enqueued_at"])}
+            active_jobs = [
+                {"job_id": jid, "version": j["version"],
+                 "status": j["status"], "auto": j.get("auto", False),
+                 "enqueued_at": iso(j["enqueued_at"])}
                 for jid, j in jobs.items()
-                if j["status"] == "in_flight"
+                if j["status"] in ("in_flight", "queued")
             ]
             return jsonify(
                 {
                     "rule": dict(rule),
                     "expr_version": expr_version,
                     "last_accepted_ts": iso(last_accepted_ts),
-                    "in_flight": in_flight,
+                    "in_flight": [j for j in active_jobs if j["status"] == "in_flight"],
+                    "queued": [j for j in active_jobs if j["status"] == "queued"],
+                    "scheduler": {
+                        "running": running_queries,
+                        "max_running": MAX_RUNNING_QUERIES,
+                        "manual_queued": len(manual_queue),
+                        "max_manual_queued": MAX_MANUAL_QUEUED,
+                        "auto_job_id": auto_job_id,
+                        "auto_waiting": auto_waiting,
+                        "auto_pending": auto_pending,
+                    },
                     "targets": rows,
                     "events": list(reversed(events[-30:])),
                 }
@@ -406,24 +553,26 @@ def create_app() -> Flask:
             except (TypeError, ValueError):
                 return jsonify({"error": "delay_ms 必须是非负整数"}), 400
         try:
-            job_id = enqueue_sample(delay_ms)
+            job_id = enqueue_manual(delay_ms)
         except RuntimeError as exc:
-            return jsonify({"error": str(exc)}), 429
+            return jsonify({"error": str(exc), "busy": True}), 429
         return jsonify({"ok": True, "job_id": job_id}), 202
 
     @app.get("/api/jobs")
     def list_jobs():
         with state_lock:
             out = []
-            for jid, j in sorted(jobs.items(), key=lambda kv: kv[1].get("enqueued_at", 0), reverse=True)[:50]:
+            for jid, j in sorted(jobs.items(), key=lambda kv: kv[1].get("enqueued_at", 0), reverse=True)[:200]:
                 out.append(
                     {
                         "job_id": jid,
                         "status": j["status"],
+                        "auto": j.get("auto", False),
                         "version": j["version"],
                         "sample_ts": iso(j.get("sample_ts")),
                         "reason": j.get("reason"),
                         "enqueued_at": iso(j.get("enqueued_at")),
+                        "started_at": iso(j.get("started_at")),
                         "finished_at": iso(j.get("finished_at")),
                     }
                 )

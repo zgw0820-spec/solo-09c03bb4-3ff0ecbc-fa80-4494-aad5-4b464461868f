@@ -42,14 +42,15 @@
   .ev { padding:4px 0; border-bottom:1px dashed var(--line); display:flex; gap:8px; }
   .ev .t { color:var(--muted); flex:none; }
   .ev-stale { color:#f0abfc; } .ev-reset { color:#fdba74; } .ev-query_failed, .ev-error { color:#fca5a5; }
-  .ev-rule { color:#93c5fd; } .ev-sample { color:#cbd5e1; }
+  .ev-rule { color:#93c5fd; } .ev-sample { color:#cbd5e1; } .ev-schedule { color:#7dd3fc; }
   code { background:#0b1220; padding:1px 6px; border-radius:4px; }
 </style>
 </head>
 <body>
 <header>
   <h1>磁盘余量告警演练台</h1>
-  <span class="ver">规则版本 <b id="exprVersion">-</b> · 最近接纳采样 <b id="lastAccepted">-</b> · 在途 <b id="inFlight">0</b></span>
+  <span class="ver">规则版本 <b id="exprVersion">-</b> · 最近接纳采样 <b id="lastAccepted">-</b>
+    · 查询名额 <b id="slotUsage">0/8</b> · 在跑 <b id="inFlight">0</b> · 排队 <b id="queuedCount">0</b></span>
 </header>
 
 <main>
@@ -89,6 +90,7 @@
         <button id="sampleBtn">立即并发采样</button>
       </div>
     </div>
+    <div class="meta" id="schedInfo">调度：读取中…</div>
     <div class="meta" id="sampleMsg"></div>
   </section>
 
@@ -165,18 +167,34 @@ $("sampleBtn").onclick = async () => {
   const delayRaw = $("oneShotDelay").value;
   const body = {};
   if (delayRaw !== "") body.delay_ms = Number(delayRaw);
+  const msg = $("sampleMsg");
+  msg.className = ""; msg.textContent = "";
   try {
     const r = await api("/api/sample", {
       method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)
     });
-    $("sampleMsg").textContent = "采样已入队（job " + r.job_id + "），接口不等待回包";
-  } catch (e) { $("sampleMsg").textContent = "采样失败：" + e.message; }
+    msg.className = "ok-msg";
+    msg.textContent = "采样已入队（job " + r.job_id + "），接口不等待回包";
+  } catch (e) {
+    msg.className = "err-msg";
+    msg.textContent = "采样忙，请求被拒绝（未生成任务）：" + e.message;
+  }
 };
 
 function renderState(s) {
   $("exprVersion").textContent = "v" + s.expr_version;
   $("lastAccepted").textContent = s.last_accepted_ts || "无";
   $("inFlight").textContent = s.in_flight.length;
+  $("queuedCount").textContent = (s.queued || []).length;
+  const sc = s.scheduler || {running: 0, max_running: 8, manual_queued: 0,
+                             max_manual_queued: 8, auto_waiting: false, auto_pending: false};
+  $("slotUsage").textContent = sc.running + "/" + sc.max_running;
+  const autoText = sc.auto_job_id
+    ? (sc.auto_waiting ? "自动采样：等候空位" : "自动采样：在跑")
+      + (sc.auto_pending ? "（错过周期已合并一轮）" : "")
+    : "自动采样：空闲";
+  $("schedInfo").textContent =
+    `调度：在跑 ${sc.running}/${sc.max_running}，手动排队 ${sc.manual_queued}/${sc.max_manual_queued}（队满时网页报忙、请求被拒不生成任务）；${autoText}`;
   if (document.activeElement !== $("expr")) $("expr").value = s.rule.expr;
   if (document.activeElement !== $("waitSeconds")) $("waitSeconds").value = s.rule.wait_seconds;
 

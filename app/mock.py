@@ -48,9 +48,12 @@ SCENARIOS = {
 def create_app() -> Flask:
     app = Flask(__name__)
     lock = threading.Lock()
+    # hold 模式：/query 在延时后继续阻塞，直到配置释放，供测试精确掌控腾位时机
+    hold_event = threading.Event()
     state = {
         "scenario": "healthy",
         "latency_ms": 0,  # 全局回包延时，可被单次请求 delay_ms 覆盖
+        "hold": False,    # True 时查询阻塞等待 release
     }
 
     @app.get("/query")
@@ -69,6 +72,11 @@ def create_app() -> Flask:
                 pass
         if base_delay:
             time.sleep(base_delay / 1000.0)
+        # hold 模式：阻塞到 POST /config {"hold": false} 释放（采样时刻已在前面固定）
+        with lock:
+            holding = state["hold"]
+        if holding:
+            hold_event.wait()
 
         if cfg["fail"]:
             resp = jsonify(
@@ -106,6 +114,7 @@ def create_app() -> Flask:
                 {
                     "scenario": state["scenario"],
                     "latency_ms": state["latency_ms"],
+                    "hold": state["hold"],
                     "available": list(SCENARIOS.keys()),
                 }
             )
@@ -124,6 +133,12 @@ def create_app() -> Flask:
                     state["latency_ms"] = max(0, int(body["latency_ms"]))
                 except (TypeError, ValueError):
                     return jsonify({"error": "latency_ms 必须是非负整数"}), 400
+            if "hold" in body:
+                state["hold"] = bool(body["hold"])
+                if state["hold"]:
+                    hold_event.clear()
+                else:
+                    hold_event.set()
             return jsonify({"ok": True, **state})
 
     return app

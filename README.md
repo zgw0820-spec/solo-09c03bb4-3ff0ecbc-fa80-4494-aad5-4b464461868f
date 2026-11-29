@@ -15,7 +15,14 @@
 5. **乱序防护**：`sample_ts` 早于最近已接纳采样的回包直接丢弃（`stale_order`），
    较早采样不会覆盖较新采样。
 6. **查询失败不改状态**：HTTP 非 200、超时、非法 JSON 只记事件，状态保持不变。
-7. 并发采样：`POST /api/sample` 立即入队线程池并返回 `job_id`（HTTP 202）。
+7. **采样调度（有界，修复点）**：
+   - 同时最多运行 **8 个查询**；手动采样可用满 8 个在跑名额，另有 **8 个排队名额**。
+     队满（8 在跑 + 8 排队）时 `POST /api/sample` 返回 **429 忙**，被拒请求不生成任务。
+   - 自动采样**最多一轮**在跑或在等；上一轮未结束时错过的周期**合并为一轮**等候，不堆积。
+   - 有空位时：等候中的**自动采样优先**启动，手动采样按**入队顺序 FIFO** 放行。
+   - 只有**查询结束**才腾名额——成功接纳、失败、超时、`stale_version`/`stale_order`
+     作废都一样，名额不会泄漏。
+   - 回包的告警判定完全沿用规则 1-6，调度层不参与状态判定。
 
 状态判定：`streak = 0` → 正常；`0 < streak < wait_seconds` → 待触发；
 `streak >= wait_seconds` → 告警。
@@ -29,7 +36,9 @@ docker compose up --build
 ```
 
 页面上可切换替身体例（healthy / one_tight / multi_tight / node1_root_only / fail）、
-设置全局回包延迟、单次采样附加延迟（制造乱序）。规则保存在命名卷
+设置全局回包延迟、单次采样附加延迟（制造乱序）。替身还支持 **hold 挂起模式**
+（`POST /config {"hold": true}`）：查询会阻塞到 `{"hold": false}` 才统一回包，
+用于在演练/测试中精确掌控查询结束与腾名额的时机。规则保存在命名卷
 `drill-data` 的 `rules.json` 中。
 
 ## 本地无 Docker 演练
@@ -47,19 +56,20 @@ python3 -m venv --without-pip .venv
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/state` | 规则、版本、目标状态、最近事件 |
+| GET | `/api/state` | 规则、版本、目标状态、最近事件、调度器名额/排队/自动采样状态 |
 | POST | `/api/rules` | 保存规则（不等回包；body: `expr`, `wait_seconds`） |
-| POST | `/api/sample` | 并发采样，立即返回 `job_id`（可选 `delay_ms`） |
-| GET | `/api/jobs` | 采样任务结果（accepted / stale_version / stale_order / failed / in_flight） |
-| GET/POST | `/api/mock/config` | 替身配置代理 |
+| POST | `/api/sample` | 手动采样，立即返回 `job_id`（202）；队满返回 429 `busy`，被拒不生成任务 |
+| GET | `/api/jobs` | 采样任务（queued / in_flight / accepted / stale_version / stale_order / failed） |
+| GET/POST | `/api/mock/config` | 替身配置代理（含 `hold` 挂起开关） |
 | GET | `http://mock:9091/query?query=...&delay_ms=...` | Prometheus instant query 替身 |
 
 ## 目录
 
 ```
-app/web.py             演练页与状态机
-app/mock.py            Prometheus 即时查询替身（可切换样例/延迟/失败）
-app/static/index.html  单页前端（原生 JS，1s 轮询）
-tests/test_drill.py    黑盒端到端断言（换版、乱序、失败、清零、并发等）
+app/web.py             演练页、状态机与有界采样调度（8 在跑 + 8 手动排队）
+app/mock.py            Prometheus 即时查询替身（可切换样例/延迟/失败/hold 挂起）
+app/static/index.html  单页前端（原生 JS，1s 轮询，显示名额/排队/报忙）
+tests/test_drill.py    黑盒端到端断言（换版、乱序、失败、清零、并发、队满报忙、
+                       自动采样合并与优先空位、超时/作废腾名额等）
 docker-compose.yml     drill(8080) + mock(9091)
 ```

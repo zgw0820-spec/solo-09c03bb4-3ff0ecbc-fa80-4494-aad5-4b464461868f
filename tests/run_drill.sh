@@ -19,6 +19,7 @@ MOCK_QUERY_URL=http://127.0.0.1:9091/query \
 MOCK_PID=$!
 
 echo "== 启动 web (8080，关闭自动采样避免干扰断言) =="
+# 注：T11-T13 调度专项由 test_drill.py 自行拉起 8081 自动采样实例（SAMPLE_INTERVAL=1）
 MOCK_QUERY_URL=http://127.0.0.1:9091/query \
 MOCK_CONFIG_URL=http://127.0.0.1:9091/config \
 DATA_DIR="$ROOT/data" SAMPLE_INTERVAL=0 PORT=8080 \
